@@ -124,4 +124,19 @@ for tag in $old $new; do PRUNE=1 lnd $tag stopped TestPurgeVerify; done
 purge stopped -v delete=yes | grep Finished
 PRUNE=1 lnd $new stopped TestPurgeVerify 1
 
+echo "== wrapper script"
+newdb wrapper
+lnd $new wrapper TestPurgeSetup
+wrapper() { "$here/../lnd-purge-tombstones.sh" "$@" 2>&1; }
+rows=$(query wrapper 'SELECT count(*) FROM channeldb_kv')
+wrapper --docker "$pg" -U postgres -d wrapper | grep -q 'Report only' ||
+    fail "no report"
+if wrapper --delete --docker "$pg" -U postgres -d wrapper <<<no >/dev/null; then
+    fail "did not abort"
+fi
+[ "$rows" = "$(query wrapper 'SELECT count(*) FROM channeldb_kv')" ] ||
+    fail "deleted rows without a confirmation"
+wrapper --delete --docker "$pg" -U postgres -d wrapper <<<yes | grep Finished
+lnd $new wrapper TestPurgeVerify 1
+
 echo "All checks passed."

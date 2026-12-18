@@ -1,6 +1,6 @@
 # lnd-purge-tombstones
 
-A `psql` script that deletes the leftover state of closed channels from an
+A script that deletes the leftover state of closed channels from an
 [lnd](https://github.com/lightningnetwork/lnd) Postgres database.
 
 > **Unofficial.** Not part of lnd and not endorsed by Lightning Labs. It
@@ -26,8 +26,24 @@ This script removes them in short transactions of 250,000 rows.
 
 - lnd v0.21.x or v0.22.0 with `db.backend=postgres`. SQLite is not supported.
   bbolt and etcd don't leave this data behind.
-- `psql`, and a role that may delete from `channeldb_kv`. lnd's own database role
-  works.
+- `bash`, and `psql` on the machine that runs the script. With `--docker`, the
+  `psql` inside the container is used instead.
+- A database role that may delete from `channeldb_kv`. lnd's own role, the one in
+  `db.postgres.dsn`, works.
+
+### Which user to run it as
+
+Run it as the Linux user that lnd runs as. Root is not needed. The user only has
+to be able to read `lnd.conf` and this directory; what the script may do in the
+database depends on the database role.
+
+```bash
+sudo -u lnd -H ./lnd-purge-tombstones.sh
+```
+
+`-H` makes `~/.lnd/lnd.conf` point to that user's home. As root the script would
+look in `/root/.lnd/lnd.conf`, so pass `--lnd-conf` in that case. `--docker` needs
+a user that may run `docker`.
 
 ## Usage
 
@@ -36,13 +52,17 @@ This script removes them in short transactions of 250,000 rows.
 Writes nothing to lnd's tables.
 
 ```bash
-psql "$DSN" -X -f lnd-purge-tombstones.sql
+git clone https://github.com/warioishere/lnd-purge-tombstones
+cd lnd-purge-tombstones
+./lnd-purge-tombstones.sh
 ```
 
-`$DSN` is the value of `db.postgres.dsn` in `lnd.conf`. With Postgres in Docker:
+It connects with `db.postgres.dsn` from `~/.lnd/lnd.conf`. Other ways to connect:
 
 ```bash
-docker exec -i <container> psql -X -U <user> -d <database> < lnd-purge-tombstones.sql
+./lnd-purge-tombstones.sh --lnd-conf /path/to/lnd.conf
+./lnd-purge-tombstones.sh "postgres://user:pass@host:5432/db"
+./lnd-purge-tombstones.sh --docker <container> -U <user> -d <database>
 ```
 
 Example output (shortened):
@@ -76,11 +96,11 @@ transaction lnd has not yet processed.
 3. Run:
 
    ```bash
-   psql "$DSN" -X -v delete=yes -f lnd-purge-tombstones.sql
+   ./lnd-purge-tombstones.sh --delete
    ```
 
-   Don't use `psql -1`: the script commits after every batch and fails inside an
-   outer transaction, without deleting anything.
+   It shows the report again and only deletes after you type `yes`. Put
+   `--delete` before the connection options.
 4. Start lnd and check `lncli listchannels`, `pendingchannels` and
    `closedchannels`.
 5. Clean up the dead rows. This can run while lnd is up:
@@ -93,7 +113,20 @@ transaction lnd has not yet processed.
    with `VACUUM FULL` (lnd stopped, needs free space for a full copy of the
    table) or `pg_repack`.
 
-The batch size can be changed with `-v batch=100000`.
+### Without the wrapper
+
+The shell script only runs `lnd-purge-tombstones.sql`, which also works alone:
+
+```bash
+psql "$DSN" -X -f lnd-purge-tombstones.sql                 # report
+psql "$DSN" -X -v delete=yes -f lnd-purge-tombstones.sql   # delete, doesn't ask
+```
+
+Add `-v batch=100000` to change the batch size. Don't use `psql -1`: the script
+commits after every batch and fails inside an outer transaction, without deleting
+anything.
+
+### Duration
 
 In a local test, deleting 2.75 million synthetic rows took 39 seconds. Expect a
 different speed on a real database.
@@ -151,6 +184,7 @@ script and reads everything back through lnd's code. It covers:
 - the report not changing anything
 - refusing to delete while another session is connected
 - starting with `db.prune-revocation` after an interrupted run
+- the shell script not deleting anything without a typed `yes`
 
 **Not covered:** a complete lnd daemon, a real node's database, and Postgres
 versions other than 16 and 18.
