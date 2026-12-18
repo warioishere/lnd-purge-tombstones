@@ -38,7 +38,7 @@ func take(t *testing.T, c *ChannelStateDB) snap {
 	require.NoError(t, err)
 	for _, ch := range open {
 		s.Open = append(s.Open, ch.FundingOutpoint.String())
-		got, err := fetchByID(c, 
+		got, err := fetchByID(c,
 			lnwire.NewChanIDFromOutPoint(ch.FundingOutpoint))
 		require.NoError(t, err)
 		require.Equal(t, ch.FundingOutpoint, got.FundingOutpoint)
@@ -71,6 +71,7 @@ func TestPurgeSetup(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		ch := createTestChannel(t, c, openChannelOption())
 		writeRevlog(t, c, ch, 5)
+		writePackages(t, c, ch)
 		if i < 4 {
 			continue
 		}

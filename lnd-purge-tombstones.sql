@@ -1,8 +1,5 @@
--- Deletes the leftover state of closed channels from lnd's Postgres KV store.
---
--- Since v0.21, lnd on Postgres closes a channel by flipping its entry in the outpoint index
--- and leaves the channel bucket, including the revocation log, on disk. This
--- script removes those buckets in short transactions.
+-- Removes only the revocation logs of resolved channels from lnd's
+-- Postgres KV store. Keep channel buckets discoverable for later cleanup.
 --
 --   Report only, writes nothing to lnd's tables:
 --     psql "$DSN" -X -f lnd-purge-tombstones.sql
@@ -10,16 +7,9 @@
 --   Delete, with lnd stopped:
 --     psql "$DSN" -X -v delete=yes -f lnd-purge-tombstones.sql
 --
--- A channel is only deleted if the outpoint index says "closed" AND its close
--- summary says it is fully resolved. Anything else is kept. The outpoint index,
--- the close summary, the historical channel and the forwarding packages stay,
--- so closedchannels keeps working.
---
--- The script can be interrupted and started again at any time. The "closed"
--- marker is never touched, and lnd checks it before it reads a channel bucket.
--- The exception is the optional migration behind db.prune-revocation, which
--- reads every bucket: with that option set, let the script finish before
--- starting lnd.
+-- Stop lnd and disable automatic restarts before deleting. If interrupted,
+-- finish the purge before restarting lnd, especially with db.prune-revocation.
+-- The session checks cannot prevent a new connection between batches.
 
 \set ON_ERROR_STOP on
 \set QUIET on
@@ -93,7 +83,9 @@ WITH top AS MATERIALIZED (
         (SELECT id FROM channeldb_kv WHERE parent_id IS NULL
             AND key = 'outpoint-bucket'::bytea) AS outpoint_id,
         (SELECT id FROM channeldb_kv WHERE parent_id IS NULL
-            AND key = 'closed-chan-bucket'::bytea) AS closed_id
+            AND key = 'closed-chan-bucket'::bytea) AS closed_id,
+        (SELECT id FROM channeldb_kv WHERE parent_id IS NULL
+            AND key = 'historical-chan-bucket'::bytea) AS hist_id
 )
 SELECT
     chan.id AS chan_id,
@@ -112,8 +104,12 @@ SELECT
         WHEN length(summary.value) < 171
              OR substring(summary.value FROM 1 FOR 36) <> chan.key
             THEN 'keep: unreadable close summary'
-        -- Byte 170 is the IsPending flag of the close summary.
-        WHEN get_byte(summary.value, 170) = 0 THEN 'purge'
+        -- SQL substring positions start at one, get_byte offsets at zero.
+        WHEN substring(summary.value FROM 45 FOR 32) <> chain.key
+          OR substring(summary.value FROM 113 FOR 33) <> node.key
+            THEN 'keep: chain or peer mismatch'
+        WHEN hist.id IS NULL THEN 'keep: missing historical channel'
+        WHEN get_byte(summary.value, 170) = 0 THEN 'resolved'
         WHEN get_byte(summary.value, 170) = 1 THEN 'keep: close still pending'
         ELSE 'keep: unreadable close summary'
     END AS state
@@ -127,22 +123,42 @@ JOIN channeldb_kv chan ON chan.parent_id = chain.id
 LEFT JOIN channeldb_kv idx ON idx.parent_id = top.outpoint_id
     AND idx.key = chan.key
 LEFT JOIN channeldb_kv summary ON summary.parent_id = top.closed_id
-    AND summary.key = chan.key;
+    AND summary.key = chan.key
+LEFT JOIN channeldb_kv hist ON hist.parent_id = top.hist_id
+    AND hist.key = chan.key AND hist.value IS NULL;
+
+-- Materialize the same narrow target set for reporting and deletion.
+-- Revocation entries are leaves keyed by an eight-byte commitment height.
+CREATE TEMP TABLE logs AS
+SELECT c.chan_id, b.id AS log_id, b.key AS log_key,
+       stats.entries, stats.invalid
+  FROM pg_temp.chans c
+  JOIN channeldb_kv b ON b.parent_id = c.chan_id AND b.value IS NULL
+   AND b.key IN ('revocation-log'::bytea, 'revocation-log-key'::bytea)
+ CROSS JOIN LATERAL (
+       SELECT count(*) AS entries,
+              count(*) FILTER (WHERE value IS NULL OR length(key) <> 8) AS invalid
+         FROM channeldb_kv WHERE parent_id = b.id
+ ) stats
+ WHERE c.state = 'resolved';
 
 \echo
 \echo 'Channel buckets by state:'
 SELECT state, count(*) AS channels FROM pg_temp.chans GROUP BY state ORDER BY state;
 
-\echo 'Closed channels that can be purged:'
+\echo 'Revocation logs of resolved channels:'
 SELECT c.channel_point, encode(c.node_pub, 'hex') AS peer,
-       (SELECT count(*) FROM channeldb_kv d WHERE d.parent_id = c.chan_id)
-       + (SELECT coalesce(sum((SELECT count(*) FROM channeldb_kv e
-                                WHERE e.parent_id = b.id)), 0)
-            FROM channeldb_kv b
-           WHERE b.parent_id = c.chan_id AND b.value IS NULL) AS rows
-  FROM pg_temp.chans c
- WHERE state = 'purge'
+       sum(l.entries + 1) AS rows, sum(l.invalid) AS invalid_entries
+  FROM pg_temp.chans c JOIN pg_temp.logs l USING (chan_id)
+ GROUP BY c.chan_id, c.channel_point, c.node_pub
  ORDER BY rows DESC;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_temp.logs WHERE invalid > 0) THEN
+        RAISE EXCEPTION 'unexpected revocation log contents, refusing to purge';
+    END IF;
+END $$;
 
 -- This block commits after every batch, so it must not run inside an outer
 -- transaction (no psql -1).
@@ -166,18 +182,19 @@ BEGIN
         RETURN;
     END IF;
 
-    SELECT coalesce(array_agg(chan_id ORDER BY chan_id), '{}')
-      INTO chan_ids FROM pg_temp.chans WHERE state = 'purge';
+    SELECT coalesce(array_agg(DISTINCT chan_id ORDER BY chan_id), '{}')
+      INTO chan_ids FROM pg_temp.logs;
 
     FOREACH chan IN ARRAY chan_ids LOOP
         pos := pos + 1;
         chan_rows := 0;
         SELECT channel_point INTO point FROM pg_temp.chans WHERE chan_id = chan;
 
-        -- Empty the nested buckets first. The revocation log is one of them
-        -- and holds nearly all rows.
-        SELECT coalesce(array_agg(id), '{}') INTO sub_ids
-          FROM channeldb_kv WHERE parent_id = chan AND value IS NULL;
+        -- Remove the legacy log first so an interruption cannot leave
+        -- only the legacy source for the optional pruning migration.
+        SELECT array_agg(log_id ORDER BY
+                         (log_key = 'revocation-log-key'::bytea) DESC) INTO sub_ids
+          FROM pg_temp.logs WHERE chan_id = chan;
 
         FOREACH sub IN ARRAY sub_ids LOOP
             -- Walk the keys in order, so that no batch has to step over the
@@ -186,13 +203,15 @@ BEGIN
             LOOP
                 PERFORM pg_temp.assert_alone();
 
+                -- Look one entry ahead so an exact multiple of the batch
+                -- size never commits an empty bucket.
                 SELECT key INTO upto_key FROM channeldb_kv
-                 WHERE parent_id = sub AND key > prev_key
-                 ORDER BY key OFFSET batch - 1 LIMIT 1;
+                 WHERE parent_id = sub AND key >= prev_key
+                 ORDER BY key OFFSET batch LIMIT 1;
 
                 IF upto_key IS NULL THEN
                     DELETE FROM channeldb_kv
-                     WHERE parent_id = sub AND key > prev_key;
+                     WHERE parent_id = sub AND key >= prev_key;
                     GET DIAGNOSTICS n = ROW_COUNT;
                     -- Drop the bucket together with its last keys. lnd's
                     -- prune-revocation migration panics on an empty one.
@@ -200,8 +219,8 @@ BEGIN
                     n := n + 1;
                 ELSE
                     DELETE FROM channeldb_kv
-                     WHERE parent_id = sub AND key > prev_key
-                       AND key <= upto_key;
+                     WHERE parent_id = sub AND key >= prev_key
+                       AND key < upto_key;
                     GET DIAGNOSTICS n = ROW_COUNT;
                 END IF;
                 COMMIT;
@@ -216,13 +235,6 @@ BEGIN
             END LOOP;
         END LOOP;
 
-        -- The foreign key cascade removes the few rows left in the bucket.
-        PERFORM pg_temp.assert_alone();
-        SELECT count(*) INTO n FROM channeldb_kv WHERE parent_id = chan;
-        DELETE FROM channeldb_kv WHERE id = chan;
-        COMMIT;
-
-        chan_rows := chan_rows + n + 1;
         total := total + chan_rows;
         RAISE NOTICE '[%/%] % done, % rows', pos,
             array_length(chan_ids, 1), point, chan_rows;

@@ -53,7 +53,35 @@ rows=$(query before 'SELECT count(*) FROM channeldb_kv')
 purge before >/dev/null
 [ "$rows" = "$(query before 'SELECT count(*) FROM channeldb_kv')" ] ||
     fail "the report changed the table"
+# Include unrelated records under every channel. Compare the entire table
+# against the original minus exactly six logs and their five entries each.
+query before "
+    WITH extra AS (
+        INSERT INTO channeldb_kv (parent_id, key)
+        SELECT parent_id, 'future-bucket'::bytea FROM channeldb_kv
+         WHERE key = 'revocation-log'::bytea RETURNING id
+    )
+    INSERT INTO channeldb_kv (parent_id, key, value)
+        SELECT id, int8send(1), 'keep'::bytea FROM extra;
+    CREATE TABLE expected AS
+        WITH logs AS (
+            SELECT l.id FROM channeldb_kv l
+              JOIN channeldb_kv c ON c.id = l.parent_id
+              JOIN channeldb_kv s ON s.key = c.key
+              JOIN channeldb_kv root ON root.id = s.parent_id
+             WHERE l.key = 'revocation-log'::bytea
+               AND root.key = 'closed-chan-bucket'::bytea
+               AND substring(s.value FROM 171 FOR 1) = '\x00'::bytea
+        )
+        SELECT * FROM channeldb_kv k WHERE NOT EXISTS (
+            SELECT 1 FROM logs WHERE logs.id IN (k.id, k.parent_id)
+        )"
+[ "$(query before 'SELECT (SELECT count(*) FROM channeldb_kv) - count(*) FROM expected')" = 36 ] ||
+    fail "unexpected fixture"
 purge before -v delete=yes -v batch=2 | grep Finished
+purge before -v delete=yes | grep 'Finished: 0'
+[ "$(query before 'SELECT count(*) FROM expected e FULL JOIN channeldb_kv k USING (id)
+    WHERE e.* IS DISTINCT FROM k.*')" = 0 ] || fail "unexpected changes outside logs"
 [ "$(query before 'SELECT count(*) FROM channeldb_kv')" -lt "$rows" ] ||
     fail "nothing was deleted"
 lnd $old before TestPurgeVerify
@@ -97,7 +125,7 @@ echo "== lnd with prune-revocation starts after an interrupted purge"
 newdb stopped
 lnd $old stopped TestPurgeSetup
 # Give the first purgeable channel a legacy revocation log, and make the
-# delete of its channel bucket fail, so the script stops right before it.
+# delete of the current log fail after the legacy log has been removed.
 query stopped "
     WITH victim AS (
         SELECT c.id FROM channeldb_kv c
@@ -115,14 +143,28 @@ query stopped "
     CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS
         'BEGIN RAISE EXCEPTION ''stopped here''; END';
     CREATE TRIGGER stop BEFORE DELETE ON channeldb_kv FOR EACH ROW
-        WHEN (OLD.value IS NULL AND length(OLD.key) = 36)
+        WHEN (OLD.value IS NULL AND OLD.key = 'revocation-log'::bytea)
         EXECUTE FUNCTION stop()"
-if out=$(purge stopped -v delete=yes); then fail "did not stop"; fi
+if out=$(purge stopped -v delete=yes -v batch=5); then fail "did not stop"; fi
 grep -q 'stopped here' <<<"$out" || fail "wrong error: $out"
+[ "$(query stopped "SELECT count(*) FROM channeldb_kv WHERE key = 'revocation-log-key'::bytea")" = 0 ] ||
+    fail "legacy log still present"
 query stopped 'DROP TRIGGER stop ON channeldb_kv'
 for tag in $old $new; do PRUNE=1 lnd $tag stopped TestPurgeVerify; done
 purge stopped -v delete=yes | grep Finished
 PRUNE=1 lnd $new stopped TestPurgeVerify 1
+
+echo "== reject unexpected nested data before any batch commits"
+newdb malformed
+lnd $new malformed TestPurgeSetup
+query malformed "
+    INSERT INTO channeldb_kv (parent_id, key)
+    SELECT id, int8send(99) FROM channeldb_kv WHERE key = 'revocation-log'::bytea"
+rows=$(query malformed 'SELECT count(*) FROM channeldb_kv')
+if out=$(purge malformed -v delete=yes -v batch=2); then fail "accepted nested data"; fi
+grep -q 'unexpected revocation log contents' <<<"$out" || fail "wrong error: $out"
+[ "$rows" = "$(query malformed 'SELECT count(*) FROM channeldb_kv')" ] ||
+    fail "deleted rows before preflight completed"
 
 echo "== wrapper script"
 newdb wrapper

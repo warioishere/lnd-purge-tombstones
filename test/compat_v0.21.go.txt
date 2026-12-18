@@ -19,3 +19,7 @@ func countRevlog(t *testing.T, c *ChannelStateDB, ch *OpenChannel) int {
 func writeRevlog(t *testing.T, c *ChannelStateDB, ch *OpenChannel, n int) {
 	writeTestRevlogEntries(t, ch, n)
 }
+
+func writePackages(t *testing.T, c *ChannelStateDB, ch *OpenChannel) {
+	writeTestForwardingPackages(t, ch, 1)
+}
