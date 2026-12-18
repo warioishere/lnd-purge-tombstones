@@ -1,0 +1,21 @@
+//go:build kvdb_postgres
+
+package channeldb
+
+import (
+	"testing"
+
+	"github.com/lightningnetwork/lnd/lnwire"
+)
+
+func fetchByID(c *ChannelStateDB, id lnwire.ChannelID) (*OpenChannel, error) {
+	return c.FetchChannelByID(nil, id)
+}
+
+func countRevlog(t *testing.T, c *ChannelStateDB, ch *OpenChannel) int {
+	return countRevlogEntries(t, ch)
+}
+
+func writeRevlog(t *testing.T, c *ChannelStateDB, ch *OpenChannel, n int) {
+	writeTestRevlogEntries(t, ch, n)
+}
