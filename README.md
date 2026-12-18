@@ -172,7 +172,7 @@ packages, and does not wait for the close to be resolved.
 
 ```bash
 test/run.sh               # postgres:18
-test/run.sh postgres:16
+test/run.sh postgres:17   # any other version
 ```
 
 Needs Docker, Git and Go. It builds lnd's `channeldb` package from the v0.21.8
@@ -186,8 +186,9 @@ script and reads everything back through lnd's code. It covers:
 - starting with `db.prune-revocation` after an interrupted run
 - the shell script not deleting anything without a typed `yes`
 
-**Not covered:** a complete lnd daemon, a real node's database, and Postgres
-versions other than 16 and 18.
+The tests pass on Postgres 13, 14, 15, 16, 17 and 18.
+
+**Not covered:** a complete lnd daemon and a real node's database.
 
 ## License
 
