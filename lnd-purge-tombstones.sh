@@ -7,7 +7,7 @@ usage() {
 Usage: lnd-purge-tombstones.sh [--delete] [--lnd-conf FILE | --docker CONTAINER] [psql arguments]
 
 Without --delete it only shows what would be deleted. With --delete it shows
-the same report and asks before deleting. Stop lnd first.
+the same report and asks before deleting. Stop lnd first and disable automatic restarts until the purge finishes.
 
   ./lnd-purge-tombstones.sh                       connect as lnd.conf says
   ./lnd-purge-tombstones.sh --lnd-conf /path/lnd.conf
@@ -62,7 +62,7 @@ fi
 [ "$delete" = yes ] || exit 0
 
 echo
-echo "The channels listed above will be deleted permanently. lnd must be stopped."
+echo "Only the listed revocation logs will be deleted permanently. Keep lnd stopped and automatic restarts disabled until completion."
 read -r -p 'Type "yes" to continue: ' answer || true
 [ "$answer" = yes ] || die "aborted, nothing was deleted"
 
